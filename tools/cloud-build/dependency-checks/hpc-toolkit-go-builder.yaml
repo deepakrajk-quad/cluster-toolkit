@@ -16,51 +16,36 @@
 
 timeout: 3600s
 logsBucket: "gs://$PROJECT_NUMBER.cloudbuild-logs.googleusercontent.com"
+options:
+  machineType: N1_HIGHCPU_8
+  diskSizeGb: 200
+  env:
+  - 'GOMODCACHE=/builder/home/go/pkg/mod'
+  - 'GOCACHE=/builder/home/.cache/go-build'
+
 steps:
 # Make tests requires full history. Perform deep fetch.
 - id: git-fetch-unshallow
   name: gcr.io/cloud-builders/git
+  waitFor: ['-']
   args: ['fetch', '--unshallow']
-- name: "golang:1.26-trixie"
-  entrypoint: /bin/bash
-  args:
-  - -c
-  - |
-    make
-    make test-engine
 
-# Test go changes without Packer or Terraform installed
-- name: gcr.io/cloud-builders/docker
+# Build minimal dependency images up front in parallel using narrow build contexts
+# so workspace artifacts (such as .terraform/ directories) are never sent to Docker.
+- id: build-precommit
+  name: gcr.io/cloud-builders/docker
+  waitFor: ['-']
   args:
   - build
   - -t
   - us-central1-docker.pkg.dev/$PROJECT_ID/hpc-toolkit-repo/hpc-toolkit-partial-build:precommit
   - -f
   - tools/cloud-build/dependency-checks/Dockerfile.precommit
-  - '.'
-- name: us-central1-docker.pkg.dev/$PROJECT_ID/hpc-toolkit-repo/hpc-toolkit-partial-build:precommit
-  entrypoint: /bin/bash
-  args:
-  - -c
-  - |
-    pre-commit install
-    echo -e "\n// TEST COMMENT" >> ghpc.go
-    git add -u
-    pre-commit run
-    git reset --hard HEAD
-- name: us-central1-docker.pkg.dev/$PROJECT_ID/hpc-toolkit-repo/hpc-toolkit-partial-build:precommit
-  entrypoint: /bin/bash
-  env:
-  - SKIP=packer-readme,terraform-readme,terraform_fmt,terraform_validate,terraform_tflint
-  args:
-  - -c
-  - |
-    pre-commit install
-    pre-commit run --all-files
-    git reset --hard HEAD
+  - tools/cloud-build/dependency-checks
 
-# Test Terraform changes without Packer installed
-- name: gcr.io/cloud-builders/docker
+- id: build-terraform
+  name: gcr.io/cloud-builders/docker
+  waitFor: ['build-precommit']
   args:
   - build
   - --build-arg
@@ -69,32 +54,11 @@ steps:
   - us-central1-docker.pkg.dev/$PROJECT_ID/hpc-toolkit-repo/hpc-toolkit-partial-build:terraform
   - -f
   - tools/cloud-build/dependency-checks/Dockerfile.terraform
-  - '.'
-- name: us-central1-docker.pkg.dev/$PROJECT_ID/hpc-toolkit-repo/hpc-toolkit-partial-build:terraform
-  entrypoint: /bin/bash
-  args:
-  - -c
-  - |
-    make tests
-    make agentgateway-static
-    tflint --init
-    echo "# TEST COMMENT" >> modules/network/vpc/main.tf
-    git add -u
-    pre-commit run
-    git reset --hard HEAD
-- name: us-central1-docker.pkg.dev/$PROJECT_ID/hpc-toolkit-repo/hpc-toolkit-partial-build:terraform
-  entrypoint: /bin/bash
-  env:
-  - SKIP=packer-readme
-  args:
-  - -c
-  - |
-    pre-commit install
-    pre-commit run --all-files
-    git reset --hard HEAD
+  - tools/cloud-build
 
-# Test Packer changes without Terraform installed
-- name: gcr.io/cloud-builders/docker
+- id: build-packer
+  name: gcr.io/cloud-builders/docker
+  waitFor: ['build-precommit']
   args:
   - build
   - --build-arg
@@ -103,24 +67,140 @@ steps:
   - us-central1-docker.pkg.dev/$PROJECT_ID/hpc-toolkit-repo/hpc-toolkit-partial-build:packer
   - -f
   - tools/cloud-build/dependency-checks/Dockerfile.packer
-  - '.'
-- name: us-central1-docker.pkg.dev/$PROJECT_ID/hpc-toolkit-repo/hpc-toolkit-partial-build:packer
+  - tools/cloud-build/dependency-checks
+
+# Test building and running Go engine unit tests with only Go installed
+- id: test-go-only
+  name: "golang:1.26-trixie"
+  waitFor: ['git-fetch-unshallow']
   entrypoint: /bin/bash
   args:
   - -c
   - |
+    set -euo pipefail
+    make
+    make test-engine
+
+# Test go changes without Packer or Terraform installed
+- id: test-precommit-go-change
+  name: us-central1-docker.pkg.dev/$PROJECT_ID/hpc-toolkit-repo/hpc-toolkit-partial-build:precommit
+  waitFor: ['test-go-only', 'build-precommit']
+  entrypoint: /bin/bash
+  args:
+  - -c
+  - |
+    set -euo pipefail
+    cleanup() {
+      local exit_code=$?
+      git reset --hard HEAD || true
+      exit "${exit_code}"
+    }
+    trap cleanup EXIT
+    pre-commit install
+    printf '\n// TEST COMMENT\n' >> gcluster.go
+    git add -u
+    pre-commit run
+
+- id: test-precommit-all-no-tf-packer
+  name: us-central1-docker.pkg.dev/$PROJECT_ID/hpc-toolkit-repo/hpc-toolkit-partial-build:precommit
+  waitFor: ['test-precommit-go-change']
+  entrypoint: /bin/bash
+  env:
+  - SKIP=packer-readme,terraform-readme,terraform_fmt,terraform_validate,terraform_tflint
+  args:
+  - -c
+  - |
+    set -euo pipefail
+    cleanup() {
+      local exit_code=$?
+      git reset --hard HEAD || true
+      exit "${exit_code}"
+    }
+    trap cleanup EXIT
+    pre-commit install
+    pre-commit run --all-files
+
+# Test Terraform changes without Packer installed
+- id: test-terraform-no-packer
+  name: us-central1-docker.pkg.dev/$PROJECT_ID/hpc-toolkit-repo/hpc-toolkit-partial-build:terraform
+  waitFor: ['test-precommit-all-no-tf-packer', 'build-terraform']
+  entrypoint: /bin/bash
+  env:
+  - SKIP_PACKER_VALIDATE=true
+  args:
+  - -c
+  - |
+    set -euo pipefail
+    cleanup() {
+      local exit_code=$?
+      git reset --hard HEAD || true
+      exit "${exit_code}"
+    }
+    trap cleanup EXIT
+    make tests
+    make agentgateway-static
+    tflint --init
+    echo "# TEST COMMENT" >> modules/network/vpc/main.tf
+    git add -u
+    pre-commit run
+
+- id: test-precommit-all-no-packer
+  name: us-central1-docker.pkg.dev/$PROJECT_ID/hpc-toolkit-repo/hpc-toolkit-partial-build:terraform
+  waitFor: ['test-terraform-no-packer']
+  entrypoint: /bin/bash
+  env:
+  - SKIP=packer-readme
+  args:
+  - -c
+  - |
+    set -euo pipefail
+    cleanup() {
+      local exit_code=$?
+      git reset --hard HEAD || true
+      find . -type d -name .terraform -prune -exec rm -rf {} + || true
+      find . -type f -name .terraform.lock.hcl -delete || true
+      exit "${exit_code}"
+    }
+    trap cleanup EXIT
+    pre-commit install
+    pre-commit run --all-files
+
+# Test Packer changes without Terraform installed
+- id: test-packer-no-tf
+  name: us-central1-docker.pkg.dev/$PROJECT_ID/hpc-toolkit-repo/hpc-toolkit-partial-build:packer
+  waitFor: ['test-precommit-all-no-packer', 'build-packer']
+  entrypoint: /bin/bash
+  args:
+  - -c
+  - |
+    set -euo pipefail
+    cleanup() {
+      local exit_code=$?
+      git reset --hard HEAD || true
+      exit "${exit_code}"
+    }
+    trap cleanup EXIT
     make
     git status
     echo "# TEST COMMENT" >> modules/packer/custom-image/image.pkr.hcl
     git add -u
     pre-commit run
-- name: us-central1-docker.pkg.dev/$PROJECT_ID/hpc-toolkit-repo/hpc-toolkit-partial-build:packer
+
+- id: test-precommit-all-no-tf
+  name: us-central1-docker.pkg.dev/$PROJECT_ID/hpc-toolkit-repo/hpc-toolkit-partial-build:packer
+  waitFor: ['test-packer-no-tf']
   entrypoint: /bin/bash
   env:
   - SKIP=terraform-readme,terraform_fmt,terraform_validate,terraform_tflint
   args:
   - -c
   - |
+    set -euo pipefail
+    cleanup() {
+      local exit_code=$?
+      git reset --hard HEAD || true
+      exit "${exit_code}"
+    }
+    trap cleanup EXIT
     pre-commit install
     pre-commit run --all-files
-    git reset --hard HEAD
