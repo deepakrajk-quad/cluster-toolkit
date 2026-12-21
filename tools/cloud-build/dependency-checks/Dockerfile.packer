@@ -14,7 +14,7 @@
 
 # PROJECT_ID is dynamically passed by Cloud Build during CI/CD.
 # To override this default for local builds, use the --build-arg flag:
-# docker build --build-arg PROJECT_ID=your-custom-project-id .
+# docker build -f tools/cloud-build/dependency-checks/Dockerfile.packer --build-arg PROJECT_ID=your-custom-project-id tools/cloud-build/dependency-checks
 ARG PROJECT_ID=hpc-toolkit-dev
 
 FROM us-central1-docker.pkg.dev/${PROJECT_ID}/hpc-toolkit-repo/hpc-toolkit-partial-build:precommit
